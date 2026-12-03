@@ -68,7 +68,7 @@ const EN = {
   check: 'Check now',
   settingsHint: 'Aliases and standby names: Settings → Plugins → Workspace Naming Guard.',
   undone: '(undone)',
-  reasons: { 'chat-title': 'Chat title', 'agent-title': 'Agent title', branch: 'Branch', prefix: 'Prefix', standby: 'Standby', undo: 'Undo' },
+  reasons: { 'chat-title': 'Chat title', 'agent-title': 'Agent title', branch: 'Branch', folder: 'Folder', prefix: 'Prefix', standby: 'Standby', undo: 'Undo' },
   help: [
     '**New workspaces** are named `Project｜Topic` automatically:',
     '',
@@ -126,7 +126,7 @@ const ZH: typeof EN = {
   check: '立即检查',
   settingsHint: '别名与待命名称：设置 → 插件 → Workspace Naming Guard。',
   undone: '（已撤销）',
-  reasons: { 'chat-title': '聊天标题', 'agent-title': '智能体标题', branch: '分支', prefix: '前缀', standby: '待命', undo: '撤销' },
+  reasons: { 'chat-title': '聊天标题', 'agent-title': '智能体标题', branch: '分支', folder: '目录', prefix: '前缀', standby: '待命', undo: '撤销' },
   help: [
     '**新工作区**会自动命名为 `项目｜主题`：',
     '',

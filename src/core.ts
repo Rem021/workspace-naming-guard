@@ -29,7 +29,7 @@ export type NameRecord = {
 }
 
 /** `undo` only appears in history: the plugin put a name back on request. */
-export type Reason = 'agent-title' | 'chat-title' | 'branch' | 'prefix' | 'standby' | 'undo'
+export type Reason = 'agent-title' | 'chat-title' | 'branch' | 'folder' | 'prefix' | 'standby' | 'undo'
 
 export type Change = {
   id: string
@@ -62,6 +62,7 @@ const WIDE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han
 const GENERIC_HEADS = new Set(['agent', 'ai', 'assistant', 'chat', 'workspace', 'task', 'orca', '工作区', '项目', '任务'])
 const DEFAULT_BRANCHES = new Set(['main', 'master', 'trunk', 'develop', 'dev'])
 const PLACEHOLDER = /^(?:(?:new|untitled)(?:\s+(?:chat|session|workspace|task))?|新(?:建)?(?:聊天|会话|工作区)|未命名(?:工作区|会话)?)(?:[\s-]*\d+)?$/iu
+const SUBAGENT_FOLDER = /^(?:worktree-)?agent-[0-9a-f]{8,}$/iu
 const POLITE_LEAD = /^(?:请问|请帮我|请你|帮我|麻烦你|麻烦|我想要|我想|我要|我们需要|能不能|可以帮我|please\s+help\s+me\s+(?:to\s+)?|please\s+|can\s+you\s+|could\s+you\s+|help\s+me\s+(?:to\s+)?|let'?s\s+)/iu
 
 /** Trims, joins `｜` (or `|`) tightly and puts one space between Han characters and Latin letters or digits. */
@@ -137,6 +138,39 @@ export function topicFromBranch(branch: string | null): string {
   const last = branch.replace(/^refs\/heads\//, '').split('/').pop() ?? ''
   const words = last.replace(/[_.]+/g, '-').replace(/-?\d{6,}$/, '')
   return humanizeSlug(words)
+}
+
+function compactKey(text: string): string {
+  return normalize(text).toLowerCase().replace(/[\s_-]+/g, '')
+}
+
+/**
+ * Low-priority topic from a detached worktree's folder basename, or ''.
+ * Skips project roots, default/generic names, random single-word slugs and subagent checkouts.
+ */
+export function topicFromFolder(path: string, project: string | null | undefined, prefix: string): string {
+  const folder = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop()?.trim() ?? ''
+  if (!folder || SUBAGENT_FOLDER.test(folder)) return ''
+  const lower = folder.toLowerCase()
+  if (DEFAULT_BRANCHES.has(lower) || GENERIC_HEADS.has(lower)) return ''
+  const folderKey = compactKey(folder)
+  const projectKey = compactKey(project ?? '')
+  const prefixKey = compactKey(prefix)
+  if ((projectKey && folderKey === projectKey) || (prefixKey && folderKey === prefixKey)) return ''
+
+  let body = normalize(folder)
+  for (const lead of [normalize(prefix), prefix, normalize(project ?? '')]) {
+    const cleanLead = lead.trim()
+    if (!cleanLead) continue
+    const match = body.match(new RegExp(`^${escapeRegExp(cleanLead)}[-_\\s｜|]+(.+)$`, 'iu'))
+    if (match) {
+      body = match[1].trim()
+      break
+    }
+  }
+  if (!body || SUBAGENT_FOLDER.test(body)) return ''
+  const raw = WIDE.test(body) ? body.replace(/[-_]+/g, ' ') : topicFromBranch(body)
+  return cleanTopic(raw)
 }
 
 /**
@@ -243,6 +277,10 @@ export function proposeName(
   const fromName = isSlug(name) && /[-_/]/.test(name) ? cleanTopic(topicFromBranch(name)) : ''
   if (fromName) return { after: `${prefix}${SEP}${fromName}`, reason: 'agent-title', stage: 'final' }
 
+  // Detached worktrees without a branch or title fall back to a meaningful folder basename.
+  const fromFolder = ws.kind === 'worktree' && !ws.branch && isSlug(name) ? topicFromFolder(ws.path, ws.project, prefix) : ''
+  if (fromFolder) return { after: `${prefix}${SEP}${fromFolder}`, reason: 'folder', stage: 'final' }
+
   if (allowStandby && options.standbyNames && isSlug(name)) {
     return { after: standbyName(prefix, options.standbyLabel, standbySuffix), reason: 'standby', stage: 'standby' }
   }
@@ -282,7 +320,7 @@ export function planAll(
     // A branch/standby is provisional; a title from the same chat can improve later.
     // A meaningful workspace name that we did not generate is never replaced by a chat.
     const acceptsChat = record
-      ? record.stage === 'standby' || record.source === 'branch' ||
+      ? record.stage === 'standby' || record.source === 'branch' || record.source === 'folder' ||
         (record.source === 'chat-title' && record.sourceKey === ws.chatTitle?.sourceKey)
       : isSlug(ws.name) && !ws.name.includes(SEP)
     if (chatTopic && acceptsChat) {

@@ -2,7 +2,7 @@
 export {}
 
 declare module 'orca' {
-  type NamingReason = 'agent-title' | 'chat-title' | 'branch' | 'prefix' | 'standby' | 'undo'
+  type NamingReason = 'agent-title' | 'chat-title' | 'branch' | 'folder' | 'prefix' | 'standby' | 'undo'
 
   /** Feedback on the last pass or action; the panel words it in Orca's language. */
   type NamingNotice = {
