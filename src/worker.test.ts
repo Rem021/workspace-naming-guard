@@ -4,6 +4,7 @@ import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue } from 'orca'
 import * as main from './worker.ts'
 import type { Workspace } from './core.ts'
+import { writeSnapshot } from './state-store.ts'
 
 const ws = (id: string, name: string, over: Partial<Workspace> = {}): Workspace => ({
   id,
@@ -515,4 +516,118 @@ test('creation events use the list identity when raw and listed workspace ids di
     await worker.request('naming.check')
     assert.equal(s.named('identity:wt2:local:new'), 'Mac｜Fix new workspace')
   } finally { await worker.deactivate() }
+})
+
+test('after a crash the worker completes a paged Undo WAL and preserves manual locks without renaming again', async () => {
+  const pending = { id: 'w', before: 'Mac｜Fix the test', after: 'Fix the test', stage: 'final', reason: 'undo', at: 2 }
+  const id = 'not-in-this-list'
+  const state = {
+    version: 2, baseline: ['locked'], seen: { w: 1 }, gone: { [id]: Date.now() },
+    records: {
+      locked: { name: 'User title', stage: 'final', at: 1, locked: true },
+      [id]: { name: '测'.repeat(90_000), stage: 'final', at: 1, source: 'branch' }
+    },
+    history: [{ key: 'original', id: 'w', before: 'Fix the test', after: 'Mac｜Fix the test', reason: 'agent-title', at: 1 }],
+    pending
+  }
+  const data: Record<string, JsonValue> = {}
+  await writeSnapshot({
+    async get(k) { return data[k] ?? null },
+    async set(k, v) { data[k] = v }
+  }, state)
+  const s = sidebar([ws('w', 'Fix the test'), ws('locked', 'User title')], { storage: data })
+  const worker = await mountWorker(main, { host: s.host })
+  try {
+    const view = await worker.request('naming.check')
+    assert.equal(view.counts.locked, 2)
+    assert.equal(view.history.filter((entry) => entry.reason === 'undo').length, 1)
+    assert.equal(view.history.find((entry) => entry.key === 'original')?.undone, true)
+    assert.deepEqual(s.host.callsOf('workspace.rename'), [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a lost rename response is confirmed from the host without repeating a successful write', async () => {
+  const s = sidebar([])
+  s.host.respond('workspace.rename', ({ workspaceId, name }: { workspaceId: string; name: string }) => {
+    s.workspaces.find((w) => w.id === workspaceId)!.name = name
+    throw hostError('unavailable')
+  })
+  const worker = await mountWorker(main, { host: s.host })
+  try {
+    await worker.request('naming.check')
+    s.workspaces.push(ws('w', 'Retry proven rename'))
+    const view = await worker.request('naming.check')
+    assert.equal(view.status, 'active')
+    assert.equal(view.history[0].after, 'Mac｜Retry proven rename')
+    assert.equal(s.host.callsOf('workspace.rename').length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a near-limit v2 worker upgrades on its next rename and reloads ownership and Undo history', async () => {
+  const history = Array.from({ length: 195 }, (_, n) => ({
+    key: String(n), id: 'earlier', before: 'a'.repeat(900), after: 'Mac｜' + '归'.repeat(110), reason: 'agent-title', at: n
+  }))
+  const legacy = {
+    version: 2, baselineComplete: true, baseline: ['locked'], seen: { target: 1 }, gone: {},
+    records: { locked: { name: 'Personal title', at: 1, stage: 'final', locked: true } },
+    history, pending: null
+  }
+  const bytes = () => new TextEncoder().encode(JSON.stringify(legacy)).length
+  const targetBytes = 256 * 1024 - 33
+  // Adjust synthetic title sizes to reproduce the old store's available 33 bytes.
+  let spare = targetBytes - bytes()
+  for (const item of history) {
+    if (spare <= 0) break
+    const add = Math.min(spare, 94)
+    item.before += 'a'.repeat(add)
+    spare -= add
+  }
+  assert.equal(bytes(), targetBytes)
+  const s = sidebar([ws('locked', 'Personal title'), ws('target', 'Fix booking flow')], { storage: { 'state-v2': legacy } })
+  const first = await mountWorker(main, { host: s.host })
+  try {
+    const view = await first.request('naming.check')
+    assert.equal(view.status, 'active')
+    assert.equal(view.counts.locked, 1)
+    assert.equal(view.history[0].after, 'Mac｜Fix booking flow')
+    assert.deepEqual(s.host.data().storage['state-v2'], legacy)
+    assert.ok(s.host.data().storage['state-v3-index'])
+  } finally {
+    await first.deactivate()
+  }
+  const second = await mountWorker(main, { host: s.host })
+  try {
+    const priorWrites = s.host.callsOf('storage.set').length
+    assert.ok(priorWrites > 0, 'the host recorded the preceding migration and rename writes')
+    const view = await second.request('naming.check')
+    assert.equal(s.host.callsOf('storage.set').length, priorWrites)
+    assert.equal(view.counts.managed, 1)
+    assert.equal(view.counts.locked, 1)
+    assert.equal(s.host.callsOf('workspace.rename').length, 1)
+    const undone = await second.request('naming.undo', { key: view.history[0].key })
+    assert.equal(undone.counts.locked, 2)
+    assert.equal(s.named('target'), 'Fix booking flow')
+  } finally {
+    await second.deactivate()
+  }
+})
+
+test('an unchanged small workspace check reads its format index and state without writing', async () => {
+  const s = sidebar([ws('home', 'Mac')])
+  const worker = await mountWorker(main, { host: s.host })
+  try {
+    await worker.request('naming.check')
+    const reads = s.host.callsOf('storage.get').length
+    const writes = s.host.callsOf('storage.set').length
+    assert.equal(writes, 1)
+    await worker.request('naming.check')
+    assert.equal(s.host.callsOf('storage.get').length - reads, 2)
+    assert.equal(s.host.callsOf('storage.set').length - writes, 0)
+  } finally {
+    await worker.deactivate()
+  }
 })

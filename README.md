@@ -41,6 +41,13 @@ Naming Guard cannot tell Orca's title from a name you type when you create a wor
 
 Workspaces that existed before you installed the plugin are **never renamed on their own**. Naming Guard lists them under *Suggestions* in its panel, and you apply the ones you want. Project checkouts (a worktree on `main`, `master`, `trunk`, `develop` or `dev`, or one with a Git branch in a folder named after the project) and a project's root folder are always skipped.
 
+Large histories can outgrow Orca’s 256 KiB limit for a single private storage value. Small
+states keep their existing format. On overflow the worker writes the full state in pages and
+switches the active index only after all changed pages are saved. Unchanged pages are reused. The last single-value snapshot is
+retained. An older plugin reads that pre-migration snapshot, so downgrading does not include
+locks or Undo history added after the switch. All generations share Orca’s 5 MiB total plugin quota. If Orca refuses a write, the worker reports
+`state_write_failed` and a restart reads the last committed state.
+
 ## The panel
 
 ![The Naming Guard panel](assets/screenshot-panel.png)
