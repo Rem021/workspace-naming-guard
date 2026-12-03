@@ -5,8 +5,8 @@
 import type { JsonValue, NamingNotice, NamingView } from 'orca'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { parseAliases, planAll, shortHash, type AliasError, type Change, type NameRecord, type Options, type Plan, type Workspace } from './core.ts'
+import { readSnapshot, writeSnapshot } from './state-store.ts'
 
-const STATE_KEY = 'state-v2'
 const ACTIVE_POLL_MS = 5_000
 const IDLE_POLL_MS = 15_000
 const CREATED_DEBOUNCE_MS = 400
@@ -44,19 +44,20 @@ type State = {
   records: Record<string, NameRecord>
   history: HistoryItem[]
   /** Written before each rename so a crash mid-rename is reconciled on the next pass. */
-  pending: (Change & { at: number }) | null
+  pending: (Change & { at: number; undoKey?: string }) | null
 }
 type Settings = Options & { enabled: boolean; aliasErrors: AliasError[] }
 
 /** Stops the running activation: its timer, its subscriptions and any rename still queued. */
 let stopCurrent: (() => void) | null = null
+// Let any in-flight commit finish before a replacement activation starts using the same pages.
+let queue: Promise<unknown> = Promise.resolve()
 
 export default function activate(orca: OrcaWorkerApi): void {
   stopCurrent?.()
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let dueAt = Infinity
-  let queue: Promise<unknown> = Promise.resolve()
   let lastPlan: Plan = { auto: [], suggestions: [], locks: [], waiting: [] }
   let lastBar = ''
   let titleSyncAt: number | null = null
@@ -97,8 +98,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function loadState(): Promise<State | null> {
-    const raw = (await orca.storage.get(STATE_KEY)) as unknown as Partial<State> | null
-    if (!raw || raw.version !== 2 || !Array.isArray(raw.baseline) || !Array.isArray(raw.history)) return null
+    const raw = (await readSnapshot(orca.storage)) as unknown as Partial<State> | null
+    if (raw === null) return null
+    if (raw.version !== 2 || !Array.isArray(raw.baseline) || !Array.isArray(raw.history)) throw { code: 'state_unreadable' }
     const records = raw.records ?? {}
     // Recover the provenance of names written by v1.1, without changing locks or names.
     const recent = [...raw.history].reverse()
@@ -119,7 +121,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  const saveState = (state: State) => orca.storage.set(STATE_KEY, state as unknown as JsonValue)
+  const saveState = (state: State) => writeSnapshot(orca.storage, state as unknown as JsonValue)
 
   async function listWorkspaces(): Promise<{ workspaces: Workspace[]; truncated: boolean }> {
     const result = await orca.host.call('workspace.list')
@@ -132,7 +134,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     return new Set(Object.keys(state.seen))
   }
 
-  async function rename(state: State, change: Change, record: Partial<NameRecord> = {}): Promise<string> {
+  function finishRename(state: State, change: NonNullable<State['pending']>, name: string): void {
+    const { id, before, reason, stage, at, sourceKey } = change
+    state.records[id] = { name, stage, at, source: reason, ...(sourceKey ? { sourceKey } : {}) }
+    if (reason === 'undo') {
+      state.records[id].locked = true
+      const prior = change.undoKey ? state.history.find((h) => h.key === change.undoKey)
+        : [...state.history].reverse().find((h) => !h.undone && h.id === id && h.after === before && h.before === name)
+      if (prior) prior.undone = true
+    }
+    state.history.push({ key: `${at.toString(36)}-${Math.random().toString(36).slice(2, 7)}`, id, before, after: name, reason, at })
+    state.history = state.history.slice(-HISTORY_LIMIT)
+    state.pending = null
+  }
+
+  async function rename(state: State, change: Change, undoKey?: string): Promise<void> {
+    if (state.pending) throw { code: 'pending_rename' }
     // Recheck immediately before writing: a long batch must not overwrite a newer manual name.
     const current = (await listWorkspaces()).workspaces.find((w) => w.id === change.id)
     if (!current) throw { code: 'conflict' }
@@ -141,29 +158,31 @@ export default function activate(orca: OrcaWorkerApi): void {
       await saveState(state)
       throw { code: 'conflict' }
     }
-    state.pending = { ...change, at: Date.now() }
+    const pending = { ...change, at: Date.now(), ...(undoKey ? { undoKey } : {}) }
+    state.pending = pending
     await saveState(state)
+    let actual: string
     try {
       const result = await orca.host.call('workspace.rename', { workspaceId: change.id, name: change.after })
-      const actual = typeof result?.name === 'string' ? result.name : change.after
-      const at = Date.now()
-      state.records[change.id] = { name: actual, stage: change.stage, at, source: change.reason, ...(change.sourceKey ? { sourceKey: change.sourceKey } : {}), ...record }
-      state.history.push({
-        key: `${at.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
-        id: change.id,
-        before: change.before,
-        after: actual,
-        reason: change.reason,
-        at
-      })
-      state.history = state.history.slice(-HISTORY_LIMIT)
-      // Names come from people's prompts: keep them out of the log.
-      orca.log(`renamed a workspace (${change.reason})`)
-      return actual
-    } finally {
-      state.pending = null
-      await saveState(state)
+      actual = typeof result?.name === 'string' ? result.name : change.after
+    } catch (error) {
+      // The response may have been lost after the host committed. Keep the durable intent
+      // until we can observe the workspace. A concurrent manual rename always wins.
+      const row = (await listWorkspaces()).workspaces.find((w) => w.id === change.id)
+      if (!row) throw error
+      if (row.name !== change.after) {
+        if (row.name !== change.before) {
+          state.records[change.id] = { name: row.name, stage: 'final', at: Date.now(), locked: true }
+        }
+        state.pending = null
+        await saveState(state)
+        throw error
+      }
+      actual = row.name
     }
+    finishRename(state, pending, actual)
+    await saveState(state)
+    orca.log(`renamed a workspace (${change.reason})`)
   }
 
   function buildView(state: State, settings: Settings, notice: NamingNotice | null): NamingView {
@@ -238,10 +257,15 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     if (state.pending) {
       const ws = byId.get(state.pending.id)
+      if (!ws && truncated) throw { code: 'pending_workspace_unavailable' }
       if (ws && ws.name === state.pending.after) {
-        state.records[ws.id] = { name: ws.name, stage: state.pending.stage, at: now, source: state.pending.reason, ...(state.pending.sourceKey ? { sourceKey: state.pending.sourceKey } : {}) }
+        finishRename(state, state.pending, ws.name)
+      } else {
+        if (ws && ws.name !== state.pending.before) {
+          state.records[ws.id] = { name: ws.name, stage: 'final', at: now, locked: true }
+        }
+        state.pending = null
       }
-      state.pending = null
       dirty = true
     }
 
@@ -360,7 +384,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function act(ids: string[], mode: 'apply' | 'ignore'): Promise<NamingView> {
     const settings = await readSettings()
     const state = await loadState()
-    if (!state) return guardedPass()
+    if (!state || state.pending) return guardedPass()
     const { workspaces } = await listWorkspaces()
     const byId = new Map(workspaces.map((w) => [w.id, w]))
     const wanted = new Set(ids.slice(0, MAX_APPLY))
@@ -393,15 +417,14 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function undo(key: string): Promise<NamingView> {
     const state = await loadState()
+    if (state?.pending) return guardedPass()
     const item = state?.history.find((h) => h.key === key)
     if (!state || !item || item.undone || item.reason === 'undo') return pass({ code: 'already-undone' })
     const { workspaces } = await listWorkspaces()
     const ws = workspaces.find((w) => w.id === item.id)
     if (!ws) return pass({ code: 'gone' })
     if (ws.name !== item.after) return pass({ code: 'renamed-since', detail: ws.name })
-    await rename(state, { id: item.id, before: item.after, after: item.before, reason: 'undo', stage: 'final' }, { locked: true })
-    item.undone = true
-    await saveState(state)
+    await rename(state, { id: item.id, before: item.after, after: item.before, reason: 'undo', stage: 'final' }, item.key)
     return pass()
   }
 
