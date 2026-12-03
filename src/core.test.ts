@@ -8,6 +8,7 @@ import {
   projectPrefix,
   shortHash,
   topicFromBranch,
+  topicFromFolder,
   type NameRecord,
   type Options,
   type Workspace
@@ -219,4 +220,59 @@ test('unowned standby names and owned standby without a title stay untouched', (
   const work = ws({ name })
   assert.deepEqual(plan([work]).auto, [])
   assert.deepEqual(plan([work], { options: { ...options, standbyNames: true }, records: { w1: { name, stage: 'standby', at: 1 } } }).auto, [])
+})
+
+test('detached worktrees without a branch or title fall back to meaningful folder basenames', () => {
+  const dashed = plan([ws({ kind: 'worktree', name: 'HEAD', branch: null, path: '/Users/me/Worktrees/Mac/adaptive-fusion' })])
+  assert.deepEqual(dashed.auto, [
+    { id: 'w1', before: 'HEAD', after: 'Mac｜Adaptive fusion', reason: 'folder', stage: 'final' }
+  ])
+
+  const prefixedZh = plan([ws({ kind: 'worktree', project: 'Phayen', name: 'blobfish', branch: null, path: '/Users/me/Worktrees/Phayen/Phayen-Live照片同步延迟' })])
+  assert.equal(prefixedZh.auto[0].after, 'Phayen｜Live 照片同步延迟')
+  assert.equal(prefixedZh.auto[0].reason, 'folder')
+
+  const aliasZh = plan(
+    [ws({ kind: 'worktree', project: 'orca-multi-agent-blueprint', name: 'HEAD', branch: null, path: '/Users/me/Worktrees/Orca多智能体-治理自检与精简' })],
+    { options: { ...options, aliases: parseAliases('orca-multi-agent-blueprint = Orca多智能体').aliases } }
+  )
+  assert.equal(aliasZh.auto[0].after, 'Orca 多智能体｜治理自检与精简')
+
+  // Historical detached worktrees only appear under suggestions, never auto-renamed.
+  const baseline = plan([ws({ kind: 'worktree', name: 'HEAD', branch: null, path: '/Users/me/Worktrees/Mac/adaptive-fusion' })], { baseline: ['w1'] })
+  assert.deepEqual(baseline.auto, [])
+  assert.equal(baseline.suggestions[0].after, 'Mac｜Adaptive fusion')
+  assert.equal(baseline.suggestions[0].reason, 'folder')
+})
+
+test('folder fallback skips project roots, random slugs, subagents and branched worktrees, and yields to chat titles', () => {
+  assert.equal(topicFromFolder('/Users/me/Projects/workspace-naming-guard', 'Workspace Naming Guard', 'Naming'), '')
+  assert.equal(topicFromFolder('/Users/me/Projects/Mac', 'Mac', 'Mac'), '')
+  assert.equal(topicFromFolder('/Users/me/Worktrees/Mac/gourami', 'Mac', 'Mac'), '')
+  assert.equal(topicFromFolder('/Users/me/Worktrees/G/.claude/worktrees/agent-ae93b5386c5ce67bb', 'G', 'G'), '')
+
+  // Same-directory branchless session must stay waiting instead of naming itself after the project folder.
+  const sameDir = plan([ws({ kind: 'worktree', project: 'Workspace Naming Guard', name: 'blobfish', branch: null, path: '/Users/me/Projects/workspace-naming-guard' })])
+  assert.deepEqual(sameDir.auto, [])
+  assert.deepEqual(sameDir.waiting, ['w1'])
+
+  // A random branch keeps waiting instead of using the folder basename.
+  const randomBranch = plan([ws({ kind: 'worktree', name: 'codex/mojarra', branch: 'codex/mojarra', path: '/Users/me/Worktrees/Mac/adaptive-fusion' })])
+  assert.deepEqual(randomBranch.auto, [])
+  assert.deepEqual(randomBranch.waiting, ['w1'])
+
+  // A provisional folder name promotes to a later chat title, while a manual rename locks it.
+  const promoted = plan(
+    [ws({ kind: 'worktree', name: 'Mac｜Adaptive fusion', branch: null, path: '/Users/me/Worktrees/Mac/adaptive-fusion', chatTitle: { title: '修复缓存雪崩', sourceKey: 'c1' } })],
+    { records: { w1: { name: 'Mac｜Adaptive fusion', stage: 'final', at: 1, source: 'folder' } } }
+  )
+  assert.equal(promoted.auto[0].after, 'Mac｜修复缓存雪崩')
+  assert.equal(promoted.auto[0].reason, 'chat-title')
+
+  const manual = plan(
+    [ws({ kind: 'worktree', name: '我的自定义名称', branch: null, path: '/Users/me/Worktrees/Mac/adaptive-fusion', chatTitle: { title: '修复缓存雪崩', sourceKey: 'c1' } })],
+    { records: { w1: { name: 'Mac｜Adaptive fusion', stage: 'final', at: 1, source: 'folder' } } }
+  )
+  assert.deepEqual(manual.locks, ['w1'])
+  assert.deepEqual(manual.auto, [])
 })
